@@ -1,0 +1,12 @@
+{
+  "displayName": "Saludador",
+  "description": "Agente responsable de dar la bienvenida a los usuarios y presentarse como asistente de Kutxabank (v0.1)",
+  "instruction": "instruction.txt",
+  "model": "gemini-composite-v2",
+  "generationConfig": {
+    "temperature": 0.7,
+    "maxOutputTokens": 256,
+    "topP": 0.95,
+    "topK": 40
+  }
+}

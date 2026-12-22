@@ -1,0 +1,22 @@
+{
+  "displayName": "Kutxabank KB PoC",
+  "description": "Aplicación conversacional de Kutxabank - Knowledge Base Proof of Concept (v0.1 Saludador)",
+  "globalInstruction": "global_instruction.txt",
+  "agents": [
+    {
+      "name": "saludador",
+      "displayName": "Saludador",
+      "agent": "agents/saludador/saludador.json",
+      "description": "Agente de bienvenida que saluda a los usuarios y los orienta"
+    }
+  ],
+  "routingAgent": {
+    "agent": "saludador",
+    "description": "El agente saludador maneja todas las interacciones iniciales"
+  },
+  "variableDeclarations": {
+    "ENVIRONMENT": "$env_var",
+    "GCP_PROJECT": "$env_var",
+    "MODALITY": "$env_var"
+  }
+}
