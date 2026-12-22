@@ -36,3 +36,18 @@ projects:
       "calima/env/qa": "calima/env/dev"
       "calima/env/stage": "calima/env/qa"
       "calima/env/prod": "calima/env/stage"
+
+  omnicanal:
+    directory: "kb-poc-omnicanal"
+    main_branch: "omnicanal/main"
+    env_pattern: "omnicanal/env/*"
+    feature_pattern: "omnicanal/features/**"
+    fix_pattern: "omnicanal/fixes/**"
+    promotions:
+      "omnicanal/env/dev": "omnicanal/env/qa"
+      "omnicanal/env/qa": "omnicanal/env/stage"
+      "omnicanal/env/stage": "omnicanal/env/prod"
+    backmerges:
+      "omnicanal/env/qa": "omnicanal/env/dev"
+      "omnicanal/env/stage": "omnicanal/env/qa"
+      "omnicanal/env/prod": "omnicanal/env/stage"

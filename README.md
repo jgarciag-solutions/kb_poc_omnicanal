@@ -10,8 +10,8 @@ Este repositorio aloja el código, la configuración declarativa, las evaluacion
 
 Cada aplicación CXAS desarrollada a partir de esta base define su alcance funcional, reglas de negocio, arquitectura técnica y criterios de aceptación en sus propios documentos dentro de su carpeta de proyecto (`<directorio_app>/`):
 
-- **PRD (Product Requirements Document):** `<directorio_app>/prd.md` *(reemplazar en la rama de la aplicación por el enlace directo a su PRD, por ejemplo `[PRD de la aplicación](cxas-roadshow-calima/prd.md)`)*
-- **TDD (Technical Design Document):** `<directorio_app>/tdd.md` *(arquitectura de agentes, herramientas, callbacks y matriz de trazabilidad de tests)*
+- **PRD (Product Requirements Document):** [PRD de la aplicación](kb-poc-omnicanal/prd.md)
+- **TDD (Technical Design Document):** [TDD de la aplicación](kb-poc-omnicanal/tdd.md) *(arquitectura de agentes, herramientas, callbacks y matriz de trazabilidad de tests)*
 
 ---
 
