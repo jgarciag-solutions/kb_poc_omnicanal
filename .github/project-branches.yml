@@ -1,0 +1,38 @@
+# Declarative mapping of project branch namespaces to directories and promotion targets.
+# Used as documentation and reference for CI/CD workflows.
+
+projects:
+  core:
+    directory: "."
+    main_branch: "core/main"
+    feature_pattern: "core/features/**"
+
+  base:
+    directory: "proyecto_configurador"
+    main_branch: "base/main"
+    env_pattern: "base/env/*"
+    feature_pattern: "base/features/**"
+    fix_pattern: "base/fixes/**"
+    promotions:
+      "base/env/dev": "base/env/qa"
+      "base/env/qa": "base/env/stage"
+      "base/env/stage": "base/env/prod"
+    backmerges:
+      "base/env/qa": "base/env/dev"
+      "base/env/stage": "base/env/qa"
+      "base/env/prod": "base/env/stage"
+
+  calima:
+    directory: "cxas-roadshow-calima"
+    main_branch: "calima/main"
+    env_pattern: "calima/env/*"
+    feature_pattern: "calima/features/**"
+    fix_pattern: "calima/fixes/**"
+    promotions:
+      "calima/env/dev": "calima/env/qa"
+      "calima/env/qa": "calima/env/stage"
+      "calima/env/stage": "calima/env/prod"
+    backmerges:
+      "calima/env/qa": "calima/env/dev"
+      "calima/env/stage": "calima/env/qa"
+      "calima/env/prod": "calima/env/stage"

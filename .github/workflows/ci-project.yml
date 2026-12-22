@@ -1,0 +1,205 @@
+name: CI - Project
+
+on:
+  pull_request:
+    branches:
+      - "*/env/dev"
+      - "*/env/stage"
+      - "*/env/prod"
+      - "*/features/**"
+  workflow_call:
+    inputs:
+      project:
+        description: "Explicit project key (e.g. calima, base)"
+        required: false
+        type: string
+      app_dir:
+        description: "Explicit project root directory"
+        required: false
+        type: string
+
+concurrency:
+  group: ci-project-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-project:
+    name: Resolve Project Scope
+    runs-on: ubuntu-latest
+    outputs:
+      project: ${{ steps.resolve.outputs.project }}
+      app_dir: ${{ steps.resolve.outputs.app_dir }}
+      cxas_dir: ${{ steps.resolve.outputs.cxas_dir }}
+      has_tests: ${{ steps.resolve.outputs.has_tests }}
+
+    steps:
+      - name: Enforce allowed source branch for stage and prod PRs
+        if: github.event_name == 'pull_request'
+        run: |
+          BASE="${GITHUB_BASE_REF}"
+          HEAD="${GITHUB_HEAD_REF}"
+          PROJECT="${BASE%%/*}"
+
+          case "$BASE" in
+            */env/stage)
+              if [ "$HEAD" != "${PROJECT}/env/qa" ] && [ "$HEAD" != "${PROJECT}/env/dev" ]; then
+                echo "::error::PRs targeting '${BASE}' are only allowed from '${PROJECT}/env/qa' or '${PROJECT}/env/dev' (got '${HEAD}')."
+                exit 1
+              fi
+              ;;
+            */env/prod)
+              if [ "$HEAD" != "${PROJECT}/env/stage" ]; then
+                echo "::error::PRs targeting '${BASE}' are only allowed from '${PROJECT}/env/stage' (got '${HEAD}')."
+                exit 1
+              fi
+              ;;
+          esac
+          echo "Source branch policy OK: ${HEAD} -> ${BASE}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine project and app directories
+        id: resolve
+        run: |
+          BRANCH="${GITHUB_BASE_REF:-$GITHUB_REF_NAME}"
+          PROJECT="${{ inputs.project }}"
+          APP_DIR="${{ inputs.app_dir }}"
+
+          if [ -z "$PROJECT" ]; then
+            PROJECT="${BRANCH%%/*}"
+          fi
+
+          if [ -z "$APP_DIR" ]; then
+            case "$PROJECT" in
+              calima)
+                APP_DIR="cxas-roadshow-calima"
+                ;;
+              base)
+                APP_DIR="proyecto_configurador"
+                ;;
+              *)
+                APP_DIR="$PROJECT"
+                ;;
+            esac
+          fi
+
+          CXAS_DIR=""
+          if [ -d "$APP_DIR" ]; then
+            for candidate in "$APP_DIR" "$APP_DIR/cxas_app" "$APP_DIR/app"; do
+              if [ -f "$candidate/app.json" ] || [ -f "$candidate/app.yaml" ]; then
+                CXAS_DIR="$candidate"
+                break
+              fi
+            done
+          fi
+
+          HAS_TESTS="false"
+          if [ -d "$APP_DIR" ] && find "$APP_DIR" -maxdepth 4 -type f \( -name "test_*.py" -o -name "*_test.py" \) | grep -q .; then
+            HAS_TESTS="true"
+          fi
+
+          echo "project=$PROJECT" >> "$GITHUB_OUTPUT"
+          echo "app_dir=$APP_DIR" >> "$GITHUB_OUTPUT"
+          echo "cxas_dir=$CXAS_DIR" >> "$GITHUB_OUTPUT"
+          echo "has_tests=$HAS_TESTS" >> "$GITHUB_OUTPUT"
+          echo "Resolved: branch=$BRANCH project=$PROJECT app_dir=$APP_DIR cxas_dir=$CXAS_DIR has_tests=$HAS_TESTS"
+
+  lint-and-test:
+    name: Lint & Unit Tests
+    needs: resolve-project
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Enforce allowed source branch for stage and prod PRs
+        if: github.event_name == 'pull_request'
+        run: |
+          BASE="${GITHUB_BASE_REF}"
+          HEAD="${GITHUB_HEAD_REF}"
+          PROJECT="${BASE%%/*}"
+
+          case "$BASE" in
+            */env/stage)
+              if [ "$HEAD" != "${PROJECT}/env/qa" ] && [ "$HEAD" != "${PROJECT}/env/dev" ]; then
+                echo "::error::PRs targeting '${BASE}' are only allowed from '${PROJECT}/env/qa' or '${PROJECT}/env/dev' (got '${HEAD}')."
+                exit 1
+              fi
+              ;;
+            */env/prod)
+              if [ "$HEAD" != "${PROJECT}/env/stage" ]; then
+                echo "::error::PRs targeting '${BASE}' are only allowed from '${PROJECT}/env/stage' (got '${HEAD}')."
+                exit 1
+              fi
+              ;;
+          esac
+          echo "Source branch policy OK: ${HEAD} -> ${BASE}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify no local secrets or config files are tracked
+        run: |
+          forbidden=$(git ls-files | grep -E '(^|/)(gecx-config\.json|environment(\.[^.]+)?\.json|\.env(\..*)?)$' || true)
+          if [ -n "$forbidden" ]; then
+            echo "::error::Forbidden local config/secret files are tracked in git:"
+            echo "$forbidden"
+            exit 1
+          fi
+
+      - name: Set up Python and uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install cxas-scrapi (when configured)
+        id: install-scrapi
+        env:
+          CXAS_SCRAPI_SPEC: ${{ vars.CXAS_SCRAPI_INSTALL_SPEC }}
+        run: |
+          if [ -n "$CXAS_SCRAPI_SPEC" ]; then
+            uv venv .venv --clear --quiet
+            uv pip install --python .venv/bin/python "$CXAS_SCRAPI_SPEC" pytest pyyaml
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::vars.CXAS_SCRAPI_INSTALL_SPEC is not set; skipping cxas lint until configured."
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run cxas lint
+        if: steps.install-scrapi.outputs.installed == 'true' && needs.resolve-project.outputs.cxas_dir != ''
+        env:
+          CXAS_ENV_JSON: ${{ secrets.CXAS_ENV_JSON }}
+          CXAS_ENV_FILE: ${{ vars.CXAS_ENV_FILE }}
+        run: |
+          LINT_ARGS=(--app-dir "${{ needs.resolve-project.outputs.cxas_dir }}")
+          if [ -n "$CXAS_ENV_JSON" ]; then
+            printf '%s\n' "$CXAS_ENV_JSON" > "${RUNNER_TEMP}/cxas-env.json"
+            LINT_ARGS+=(--env-file "${RUNNER_TEMP}/cxas-env.json")
+          elif [ -n "$CXAS_ENV_FILE" ] && [ -f "$CXAS_ENV_FILE" ]; then
+            LINT_ARGS+=(--env-file "$CXAS_ENV_FILE")
+          fi
+          uv run cxas --no-input lint "${LINT_ARGS[@]}"
+
+      - name: Run local pytest suite
+        if: needs.resolve-project.outputs.has_tests == 'true'
+        run: |
+          if [ -d ".venv" ]; then
+            uv run pytest "${{ needs.resolve-project.outputs.app_dir }}"
+          else
+            uv run --with pytest pytest "${{ needs.resolve-project.outputs.app_dir }}"
+          fi
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### CI - Project (${{ needs.resolve-project.outputs.project }})"
+            echo "- **Branch:** \`${GITHUB_BASE_REF:-$GITHUB_REF_NAME}\`"
+            echo "- **App dir:** \`${{ needs.resolve-project.outputs.app_dir }}\`"
+            echo "- **CXAS dir:** \`${{ needs.resolve-project.outputs.cxas_dir || 'not found (specs only)' }}\`"
+            echo "- **Tests found:** \`${{ needs.resolve-project.outputs.has_tests }}\`"
+            echo "- **cxas-scrapi installed:** \`${{ steps.install-scrapi.outputs.installed }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

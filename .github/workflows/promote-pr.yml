@@ -1,0 +1,183 @@
+name: CD - Promote & Back-Merge PR (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_branch:
+        description: "Source branch to promote (e.g. calima/env/dev)"
+        required: true
+        type: string
+      target_branch:
+        description: "Target branch (optional; auto-resolved if omitted)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  promote:
+    name: Create or Update Promotion / Back-Merge PRs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve forward promotion and back-merge targets
+        id: route
+        run: |
+          SOURCE="${{ inputs.source_branch }}"
+          FORWARD_TARGET="${{ inputs.target_branch }}"
+          BACKMERGE_TARGET=""
+
+          PROJECT="${SOURCE%%/*}"
+          if [ -z "$FORWARD_TARGET" ]; then
+            case "$SOURCE" in
+              */env/dev)
+                FORWARD_TARGET="${PROJECT}/env/qa"
+                ;;
+              */env/qa)
+                FORWARD_TARGET="${PROJECT}/env/stage"
+                BACKMERGE_TARGET="${PROJECT}/env/dev"
+                ;;
+              */env/stage)
+                FORWARD_TARGET="${PROJECT}/env/prod"
+                BACKMERGE_TARGET="${PROJECT}/env/qa"
+                ;;
+              */env/prod)
+                BACKMERGE_TARGET="${PROJECT}/env/stage"
+                ;;
+              *)
+                echo "::notice::Branch '$SOURCE' has no automatic promotion or back-merge target. Skipping."
+                echo "should_run=false" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+            esac
+          fi
+
+          if ! git show-ref --verify --quiet "refs/remotes/origin/${SOURCE}"; then
+            echo "::notice::Source branch 'origin/${SOURCE}' not found."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          FORWARD_AHEAD=0
+          if [ -n "$FORWARD_TARGET" ] && git show-ref --verify --quiet "refs/remotes/origin/${FORWARD_TARGET}"; then
+            FORWARD_AHEAD=$(git rev-list --count "origin/${FORWARD_TARGET}..origin/${SOURCE}")
+          else
+            FORWARD_TARGET=""
+          fi
+
+          BACKMERGE_AHEAD=0
+          if [ -n "$BACKMERGE_TARGET" ] && git show-ref --verify --quiet "refs/remotes/origin/${BACKMERGE_TARGET}"; then
+            BACKMERGE_AHEAD=$(git rev-list --count "origin/${BACKMERGE_TARGET}..origin/${SOURCE}")
+          else
+            BACKMERGE_TARGET=""
+          fi
+
+          if [ "$FORWARD_AHEAD" -eq 0 ] && [ "$BACKMERGE_AHEAD" -eq 0 ]; then
+            echo "::notice::No new commits on '${SOURCE}' ahead of promotion or back-merge targets."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "should_run=true" >> "$GITHUB_OUTPUT"
+          echo "source=$SOURCE" >> "$GITHUB_OUTPUT"
+          echo "forward_target=$FORWARD_TARGET" >> "$GITHUB_OUTPUT"
+          echo "forward_ahead=$FORWARD_AHEAD" >> "$GITHUB_OUTPUT"
+          echo "backmerge_target=$BACKMERGE_TARGET" >> "$GITHUB_OUTPUT"
+          echo "backmerge_ahead=$BACKMERGE_AHEAD" >> "$GITHUB_OUTPUT"
+
+      # GitHub App token (preferred) or PAT ensures PR events trigger CI checks
+      - name: Generate GitHub App token
+        id: app-token
+        if: steps.route.outputs.should_run == 'true' && vars.PROMOTION_APP_ID != ''
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.PROMOTION_APP_ID }}
+          private-key: ${{ secrets.PROMOTION_APP_PRIVATE_KEY }}
+
+      - name: Create or update promotion and back-merge Pull Requests
+        if: steps.route.outputs.should_run == 'true'
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          PAT_TOKEN: ${{ secrets.PROMOTION_PAT }}
+          FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_BRANCH: ${{ steps.route.outputs.source }}
+          FORWARD_TARGET: ${{ steps.route.outputs.forward_target }}
+          FORWARD_AHEAD: ${{ steps.route.outputs.forward_ahead }}
+          BACKMERGE_TARGET: ${{ steps.route.outputs.backmerge_target }}
+          BACKMERGE_AHEAD: ${{ steps.route.outputs.backmerge_ahead }}
+        run: |
+          TOKEN_KIND="GITHUB_TOKEN (warning: will not trigger pull_request checks)"
+          export GH_TOKEN="$FALLBACK_TOKEN"
+
+          if [ -n "$APP_TOKEN" ]; then
+            export GH_TOKEN="$APP_TOKEN"
+            TOKEN_KIND="GitHub App token"
+          elif [ -n "$PAT_TOKEN" ]; then
+            export GH_TOKEN="$PAT_TOKEN"
+            TOKEN_KIND="Fine-grained PAT"
+          else
+            echo "::warning::Neither PROMOTION_APP_* nor PROMOTION_PAT is configured. Using GITHUB_TOKEN fallback; CI checks will NOT auto-trigger on created PRs."
+          fi
+
+          upsert_pr() {
+            local kind="$1"
+            local target="$2"
+            local ahead="$3"
+            local prefix="$4"
+            local desc="$5"
+
+            local existing_pr
+            existing_pr=$(gh pr list \
+              --base "$target" \
+              --head "$SOURCE_BRANCH" \
+              --state open \
+              --json url \
+              --jq '.[0].url // ""')
+
+            local title="${prefix}: ${SOURCE_BRANCH} -> ${target}"
+            local body
+            printf -v body '%s\n' \
+              "$desc" \
+              "" \
+              "- **Type:** \`${kind}\`" \
+              "- **Source:** \`${SOURCE_BRANCH}\`" \
+              "- **Target:** \`${target}\`" \
+              "- **Commits ahead:** ${ahead}" \
+              "- **Auth mechanism:** ${TOKEN_KIND}"
+
+            if [ -n "$existing_pr" ]; then
+              echo "${kind} PR already open: $existing_pr"
+              gh pr edit "$existing_pr" --title "$title" --body "$body"
+            else
+              gh pr create \
+                --base "$target" \
+                --head "$SOURCE_BRANCH" \
+                --title "$title" \
+                --body "$body"
+            fi
+          }
+
+          if [ -n "$FORWARD_TARGET" ] && [ "$FORWARD_AHEAD" -gt 0 ]; then
+            upsert_pr \
+              "promotion" \
+              "$FORWARD_TARGET" \
+              "$FORWARD_AHEAD" \
+              "chore(promote)" \
+              "Automated promotion PR triggered after successful deployment of \`${SOURCE_BRANCH}\`."
+          fi
+
+          if [ -n "$BACKMERGE_TARGET" ] && [ "$BACKMERGE_AHEAD" -gt 0 ]; then
+            upsert_pr \
+              "back-merge" \
+              "$BACKMERGE_TARGET" \
+              "$BACKMERGE_AHEAD" \
+              "chore(back-merge)" \
+              "Automated back-merge PR to sync fixes from \`${SOURCE_BRANCH}\` back into \`${BACKMERGE_TARGET}\` so they are never lost in future releases."
+          fi

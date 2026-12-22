@@ -1,0 +1,349 @@
+name: CD - Deploy Environment
+
+on:
+  push:
+    branches:
+      - "*/env/*"
+  workflow_dispatch:
+    inputs:
+      run_platform_evals:
+        description: "Run platform simulation evals after push"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: cd-deploy-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  resolve-target:
+    name: Resolve Deployment Target
+    runs-on: ubuntu-latest
+    outputs:
+      project: ${{ steps.resolve.outputs.project }}
+      env_name: ${{ steps.resolve.outputs.env_name }}
+      gh_environment: ${{ steps.resolve.outputs.gh_environment }}
+      app_dir: ${{ steps.resolve.outputs.app_dir }}
+      cxas_dir: ${{ steps.resolve.outputs.cxas_dir }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve project and target environment
+        id: resolve
+        run: |
+          BRANCH="$GITHUB_REF_NAME"
+          PROJECT="${BRANCH%%/*}"
+
+          case "$BRANCH" in
+            */env/*)
+              ENV_NAME="${BRANCH#*/env/}"
+              ;;
+            *)
+              echo "::error::Unsupported deployment branch '$BRANCH'. Expected '<project>/env/<env>' (e.g. dev, stage, prod)."
+              exit 1
+              ;;
+          esac
+
+          case "$PROJECT" in
+            calima)
+              APP_DIR="cxas-roadshow-calima"
+              ;;
+            base)
+              APP_DIR="proyecto_configurador"
+              ;;
+            *)
+              APP_DIR="$PROJECT"
+              ;;
+          esac
+
+          CXAS_DIR=""
+          if [ -d "$APP_DIR" ]; then
+            for candidate in "$APP_DIR" "$APP_DIR/cxas_app" "$APP_DIR/app"; do
+              if [ -f "$candidate/app.json" ] || [ -f "$candidate/app.yaml" ]; then
+                CXAS_DIR="$candidate"
+                break
+              fi
+            done
+          fi
+
+          GH_ENV="${PROJECT}-${ENV_NAME}"
+          echo "project=$PROJECT" >> "$GITHUB_OUTPUT"
+          echo "env_name=$ENV_NAME" >> "$GITHUB_OUTPUT"
+          echo "gh_environment=$GH_ENV" >> "$GITHUB_OUTPUT"
+          echo "app_dir=$APP_DIR" >> "$GITHUB_OUTPUT"
+          echo "cxas_dir=$CXAS_DIR" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Deploy (${{ needs.resolve-target.outputs.gh_environment }})
+    needs: resolve-target
+    runs-on: ubuntu-latest
+    environment: ${{ needs.resolve-target.outputs.gh_environment }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check deployment configuration
+        id: config
+        env:
+          CXAS_APP_NAME: ${{ vars.CXAS_APP_NAME }}
+          CXAS_SCRAPI_SPEC: ${{ vars.CXAS_SCRAPI_INSTALL_SPEC }}
+          GCP_WIF: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SA: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+        run: |
+          if [ -z "${{ needs.resolve-target.outputs.cxas_dir }}" ]; then
+            echo "::notice::No CXAS app directory (app.json/app.yaml) found under ${{ needs.resolve-target.outputs.app_dir }}. Skipping platform push."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "$CXAS_APP_NAME" ] || [ -z "$CXAS_SCRAPI_SPEC" ] || [ -z "$GCP_WIF" ] || [ -z "$GCP_SA" ]; then
+            echo "::notice::Environment '${{ needs.resolve-target.outputs.gh_environment }}' is missing required vars/secrets (CXAS_APP_NAME, CXAS_SCRAPI_INSTALL_SPEC, GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT). Running in dry-run summary mode."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate to Google Cloud
+        if: steps.config.outputs.ready == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Python and uv
+        if: steps.config.outputs.ready == 'true'
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install cxas-scrapi
+        if: steps.config.outputs.ready == 'true'
+        env:
+          CXAS_SCRAPI_SPEC: ${{ vars.CXAS_SCRAPI_INSTALL_SPEC }}
+        run: |
+          uv venv .venv --clear --quiet
+          uv pip install --python .venv/bin/python "$CXAS_SCRAPI_SPEC"
+
+      - name: Compute semantic version (Conventional Commits)
+        id: semver
+        if: steps.config.outputs.ready == 'true'
+        run: |
+          python3 .github/scripts/compute_semver.py \
+            --project "${{ needs.resolve-target.outputs.project }}" \
+            --env "${{ needs.resolve-target.outputs.env_name }}" \
+            --app-dir "${{ needs.resolve-target.outputs.app_dir }}" \
+            --branch "${GITHUB_REF_NAME}" \
+            --run-id "${GITHUB_RUN_ID}" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Lint and push app to CXAS environment
+        id: deploy-env
+        if: steps.config.outputs.ready == 'true'
+        env:
+          CXAS_APP_NAME: ${{ vars.CXAS_APP_NAME }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_LOCATION: ${{ vars.GCP_LOCATION }}
+          CXAS_ENV_JSON: ${{ secrets.CXAS_ENV_JSON }}
+          CXAS_ENV_FILE: ${{ vars.CXAS_ENV_FILE }}
+          VERSION_NAME: ${{ steps.semver.outputs.version_name }}
+          VERSION_DESCRIPTION: ${{ steps.semver.outputs.version_description }}
+        run: |
+          CXAS_DIR="${{ needs.resolve-target.outputs.cxas_dir }}"
+          LINT_ARGS=(--app-dir "$CXAS_DIR")
+          PUSH_ARGS=(
+            --app-dir "$CXAS_DIR"
+            --to "$CXAS_APP_NAME"
+            --create-version
+            --version-name "$VERSION_NAME"
+            --version-description "$VERSION_DESCRIPTION"
+            --overwrite
+          )
+
+          if [ -n "$GCP_PROJECT_ID" ]; then
+            PUSH_ARGS+=(--project-id "$GCP_PROJECT_ID")
+          fi
+          if [ -n "$GCP_LOCATION" ]; then
+            PUSH_ARGS+=(--location "$GCP_LOCATION")
+          fi
+
+          if [ -n "$CXAS_ENV_JSON" ]; then
+            printf '%s\n' "$CXAS_ENV_JSON" > "${RUNNER_TEMP}/cxas-env.json"
+            LINT_ARGS+=(--env-file "${RUNNER_TEMP}/cxas-env.json")
+            PUSH_ARGS+=(--env-file "${RUNNER_TEMP}/cxas-env.json")
+          elif [ -n "$CXAS_ENV_FILE" ] && [ -f "$CXAS_ENV_FILE" ]; then
+            LINT_ARGS+=(--env-file "$CXAS_ENV_FILE")
+            PUSH_ARGS+=(--env-file "$CXAS_ENV_FILE")
+          fi
+
+          uv run cxas --no-input lint "${LINT_ARGS[@]}"
+
+          if PUSH_OUTPUT=$(uv run cxas --no-input push "${PUSH_ARGS[@]}" 2>&1); then
+            echo "$PUSH_OUTPUT"
+          else
+            echo "$PUSH_OUTPUT"
+            if [ -n "$GCP_PROJECT_ID" ] && [ -n "$GCP_LOCATION" ] && printf '%s\n' "$PUSH_OUTPUT" | grep -qi "not found"; then
+              echo "Target app '$CXAS_APP_NAME' not found yet; creating it..."
+              uv run cxas --no-input create "$CXAS_APP_NAME" \
+                --project-id "$GCP_PROJECT_ID" \
+                --location "$GCP_LOCATION" \
+                --description "CXAS environment app (${{ needs.resolve-target.outputs.gh_environment }})"
+
+              PUSH_OUTPUT=$(uv run cxas --no-input push "${PUSH_ARGS[@]}" 2>&1)
+              echo "$PUSH_OUTPUT"
+            else
+              exit 1
+            fi
+          fi
+
+          APP_RESOURCE_NAME=$(printf '%s\n' "$PUSH_OUTPUT" | grep -oE 'projects/[^[:space:]/]+/locations/[^[:space:]/]+/apps/[^[:space:]/]+' | tail -n 1)
+          if [ -z "$APP_RESOURCE_NAME" ]; then
+            APP_RESOURCE_NAME="$CXAS_APP_NAME"
+          fi
+          echo "app_resource_name=$APP_RESOURCE_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Create and push Git release tag (prod only)
+        if: steps.config.outputs.ready == 'true' && steps.semver.outputs.should_tag == 'true'
+        env:
+          GIT_TAG: ${{ steps.semver.outputs.git_tag }}
+          VERSION_NAME: ${{ steps.semver.outputs.version_name }}
+          VERSION_DESCRIPTION: ${{ steps.semver.outputs.version_description }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/${GIT_TAG}" >/dev/null; then
+            echo "::notice::Git tag '${GIT_TAG}' already exists; skipping tag creation."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$GIT_TAG" -m "Release ${VERSION_NAME} (${VERSION_DESCRIPTION})"
+          git push origin "refs/tags/${GIT_TAG}"
+          echo "Created and pushed Git tag '${GIT_TAG}'"
+
+      - name: Run deterministic tool and callback tests (100% gate — manual dispatch)
+        if: steps.config.outputs.ready == 'true' && github.event_name == 'workflow_dispatch' && inputs.run_platform_evals
+        env:
+          APP_RESOURCE_NAME: ${{ steps.deploy-env.outputs.app_resource_name }}
+        run: |
+          CXAS_DIR="${{ needs.resolve-target.outputs.cxas_dir }}"
+          APP_DIR="${{ needs.resolve-target.outputs.app_dir }}"
+          EVALS_DIR="${APP_DIR}/evals"
+          if [ ! -d "$EVALS_DIR" ] && [ -d "${CXAS_DIR}/evals" ]; then
+            EVALS_DIR="${CXAS_DIR}/evals"
+          fi
+          if [ -d "$EVALS_DIR" ]; then
+            CALLBACK_APP_DIR="$CXAS_DIR"
+            if [ -d "${EVALS_DIR}/callback_tests" ]; then
+              CALLBACK_APP_DIR="${EVALS_DIR}/callback_tests"
+            fi
+
+            EVAL_ARGS=(
+              --app-name "$APP_RESOURCE_NAME"
+              --app-dir "$CALLBACK_APP_DIR"
+              --run
+              --include "tools,callbacks"
+              --min-pass-rate "1.0"
+              --github-step-summary
+              --format html
+              --output-dir "${APP_DIR}/eval-reports"
+              --output "${APP_DIR}/eval-reports/ci-${{ needs.resolve-target.outputs.env_name }}-deterministic.html"
+            )
+            if [ -d "${EVALS_DIR}/tool_tests" ]; then
+              EVAL_ARGS+=(--tool-test-file "${EVALS_DIR}/tool_tests")
+            fi
+
+            mkdir -p "${APP_DIR}/eval-reports"
+            uv run cxas --no-input evals report "${EVAL_ARGS[@]}"
+          else
+            echo "No evals directory found; skipping deterministic evals."
+          fi
+
+      - name: Run golden evaluations (batched — manual dispatch)
+        if: ${{ !cancelled() && steps.config.outputs.ready == 'true' && steps.deploy-env.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.run_platform_evals }}
+        env:
+          APP_RESOURCE_NAME: ${{ steps.deploy-env.outputs.app_resource_name }}
+          GOLDENS_MIN_PASS_RATE: ${{ vars.PR_GOLDENS_MIN_PASS_RATE }}
+          GOLDENS_PARALLEL: ${{ vars.PR_GOLDENS_PARALLEL }}
+        run: |
+          GOLDENS_THRESHOLD="${GOLDENS_MIN_PASS_RATE:-0.8}"
+          GOLDENS_BATCH="${GOLDENS_PARALLEL:-20}"
+          CXAS_DIR="${{ needs.resolve-target.outputs.cxas_dir }}"
+          APP_DIR="${{ needs.resolve-target.outputs.app_dir }}"
+          EVALS_DIR="${APP_DIR}/evals"
+          if [ ! -d "$EVALS_DIR" ] && [ -d "${CXAS_DIR}/evals" ]; then
+            EVALS_DIR="${CXAS_DIR}/evals"
+          fi
+          if [ -d "${EVALS_DIR}/goldens" ]; then
+            mkdir -p "${APP_DIR}/eval-reports"
+            uv run python .github/scripts/run_platform_goldens.py \
+              --app-name "$APP_RESOURCE_NAME" \
+              --app-dir "$CXAS_DIR" \
+              --goldens-dir "${EVALS_DIR}/goldens" \
+              --min-pass-rate "$GOLDENS_THRESHOLD" \
+              --golden-parallel "$GOLDENS_BATCH" \
+              --github-step-summary \
+              --output-dir "${APP_DIR}/eval-reports" \
+              --output "${APP_DIR}/eval-reports/ci-${{ needs.resolve-target.outputs.env_name }}-goldens.html"
+          else
+            echo "No goldens directory found; skipping golden evaluations."
+          fi
+
+      - name: Run platform simulations (80% gate, 3 runs — manual dispatch)
+        if: ${{ !cancelled() && steps.config.outputs.ready == 'true' && steps.deploy-env.outcome == 'success' && github.event_name == 'workflow_dispatch' && inputs.run_platform_evals }}
+        env:
+          APP_RESOURCE_NAME: ${{ steps.deploy-env.outputs.app_resource_name }}
+          SIMS_MIN_PASS_RATE: ${{ vars.PR_SIMS_MIN_PASS_RATE }}
+          SIMS_RUNS: ${{ vars.PR_SIMS_RUNS }}
+        run: |
+          SIMS_THRESHOLD="${SIMS_MIN_PASS_RATE:-0.8}"
+          RUN_COUNT="${SIMS_RUNS:-3}"
+          CXAS_DIR="${{ needs.resolve-target.outputs.cxas_dir }}"
+          APP_DIR="${{ needs.resolve-target.outputs.app_dir }}"
+          SIMS_DIR="${APP_DIR}/evals/simulations"
+          if [ ! -d "$SIMS_DIR" ] && [ -d "${CXAS_DIR}/evals/simulations" ]; then
+            SIMS_DIR="${CXAS_DIR}/evals/simulations"
+          fi
+          if [ -d "$SIMS_DIR" ]; then
+            uv run python .github/scripts/run_platform_scenarios.py \
+              --app-name "$APP_RESOURCE_NAME" \
+              --simulation-dir "$SIMS_DIR" \
+              --min-pass-rate "$SIMS_THRESHOLD" \
+              --runs "$RUN_COUNT" \
+              --output-json "${APP_DIR}/eval-reports/ci-${{ needs.resolve-target.outputs.env_name }}-scenarios.json" \
+              --github-step-summary
+          else
+            echo "No simulations directory found; skipping platform scenarios."
+          fi
+
+      - name: Upload eval reports artifact
+        if: steps.config.outputs.ready == 'true' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report-${{ needs.resolve-target.outputs.gh_environment }}-${{ github.run_number }}
+          path: ${{ needs.resolve-target.outputs.app_dir }}/eval-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Deployment summary
+        if: always()
+        run: |
+          {
+            echo "### CD - Deploy (${{ needs.resolve-target.outputs.gh_environment }})"
+            echo "- **Branch:** \`${GITHUB_REF_NAME}\`"
+            echo "- **App dir:** \`${{ needs.resolve-target.outputs.app_dir }}\`"
+            echo "- **CXAS dir:** \`${{ needs.resolve-target.outputs.cxas_dir || 'none' }}\`"
+            echo "- **Version:** \`${{ steps.semver.outputs.version_name || 'n/a' }}\` (bump: \`${{ steps.semver.outputs.bump || 'n/a' }}\`, prev tag: \`${{ steps.semver.outputs.previous_tag || 'none' }}\`)"
+            echo "- **Git tag (prod):** \`${{ steps.semver.outputs.should_tag == 'true' && steps.semver.outputs.git_tag || 'none' }}\`"
+            echo "- **Executed live deploy:** \`${{ steps.config.outputs.ready }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

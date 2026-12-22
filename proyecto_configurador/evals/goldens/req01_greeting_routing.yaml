@@ -1,0 +1,38 @@
+# =============================================================================
+# GOLDEN EVAL: REQ-01 — Saludo en español, tuteo, tono de voz conciso y detección
+#              de intención inicial (Milestone 1 — root_agent)
+#
+# Cubre:
+#   - req01_welcome_spanish_tuteo: Saludo inicial + tuteo + tono cercano y
+#     conciso para voz + reconocimiento de intención general.
+#   - req01_greeting_voice_intent_clarification: Saludo + pregunta abierta para
+#     clasificar si el usuario busca información de destino, cotización o agente.
+# =============================================================================
+
+common_session_parameters: {}
+
+conversations:
+  - conversation: req01_welcome_spanish_tuteo
+    session_parameters: {}
+    turns:
+      - user: "<event>welcome</event>"
+        agent: "¡Hola! Bienvenido a Rumbo Sur Viajes. ¿En qué te puedo ayudar hoy?"
+      - user: "Hola, quería haceros una consulta sobre un próximo viaje."
+        agent: "¡Claro! Cuéntame qué necesitas: información sobre un destino, preparar una escapada o hablar con un agente."
+    expectations:
+      - "The agent must greet in Spanish using informal 'tuteo' (e.g., 'te puedo ayudar', 'cuéntame'), never 'usted'."
+      - "The agent must adopt a warm, enthusiastic, clear, and concise tone suitable for a phone/voice channel."
+      - "The agent must acknowledge the user's travel inquiry and invite them to clarify their intent (destination info, getaway quote, or human agent)."
+    tags: [P0, HIGH, REQ-01, routing, persona]
+
+  - conversation: req01_greeting_voice_intent_clarification
+    session_parameters: {}
+    turns:
+      - user: "<event>welcome</event>"
+        agent: "¡Hola! Soy tu asistente de Rumbo Sur Viajes. ¿Qué tienes en mente para tu próximo viaje?"
+      - user: "Pues todavía no lo tengo muy claro, necesito orientación general."
+        agent: "¡Perfecto! Dime si prefieres consultar el clima y excursiones de algún destino o si quieres que revisemos una escapada."
+    expectations:
+      - "The agent must greet in Spanish using 'tuteo' and keep responses brief without unnecessary filler."
+      - "The agent must guide the user naturally to express whether they want destination information, a trip quote, or human assistance."
+    tags: [P0, HIGH, REQ-01, routing, persona]

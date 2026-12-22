@@ -1,0 +1,10 @@
+{
+  "gcp_project_id": "my-gcp-project-id",
+  "location": "us",
+  "app_name": "my-cxas-agent",
+  "deployed_app_id": "00000000-0000-0000-0000-000000000000",
+  "app_dir": "cxas_app/",
+  "model": "gemini-composite-v2",
+  "modality": "audio",
+  "default_channel": "audio"
+}

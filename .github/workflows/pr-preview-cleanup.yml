@@ -1,0 +1,107 @@
+name: PR - Cleanup Ephemeral App
+
+on:
+  pull_request:
+    branches:
+      - "*/env/dev"
+      - "*/env/stage"
+      - "*/env/prod"
+    types:
+      - closed
+
+concurrency:
+  group: pr-cleanup-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  resolve-cleanup:
+    name: Resolve Ephemeral App to Delete
+    runs-on: ubuntu-latest
+    outputs:
+      project: ${{ steps.resolve.outputs.project }}
+      gh_environment: ${{ steps.resolve.outputs.gh_environment }}
+      ephemeral_app: ${{ steps.resolve.outputs.ephemeral_app }}
+
+    steps:
+      - name: Compute ephemeral app name
+        id: resolve
+        run: |
+          BASE_BRANCH="${GITHUB_BASE_REF}"
+          PROJECT="${BASE_BRANCH%%/*}"
+          TARGET_ENV="${BASE_BRANCH#*/env/}"
+          PR_NUMBER="${{ github.event.pull_request.number }}"
+
+          echo "project=$PROJECT" >> "$GITHUB_OUTPUT"
+          echo "gh_environment=${PROJECT}-${TARGET_ENV}" >> "$GITHUB_OUTPUT"
+          echo "ephemeral_app=${PROJECT}-pr-${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+
+  cleanup:
+    name: Delete Ephemeral App (PR #${{ github.event.pull_request.number }})
+    needs: resolve-cleanup
+    runs-on: ubuntu-latest
+    environment: ${{ needs.resolve-cleanup.outputs.gh_environment }}
+
+    steps:
+      - name: Check cleanup configuration
+        id: config
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_LOCATION: ${{ vars.GCP_LOCATION }}
+          CXAS_APP_NAME: ${{ vars.CXAS_APP_NAME }}
+          CXAS_SCRAPI_SPEC: ${{ vars.CXAS_SCRAPI_INSTALL_SPEC }}
+          GCP_WIF: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SA: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          FALLBACK_PREFIX: ${{ needs.resolve-cleanup.outputs.gh_environment }}
+        run: |
+          EPHEMERAL_APP="${CXAS_APP_NAME:-$FALLBACK_PREFIX}-pr-${PR_NUMBER}"
+          echo "ephemeral_app=$EPHEMERAL_APP" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$GCP_PROJECT_ID" ] || [ -z "$GCP_LOCATION" ] || [ -z "$CXAS_SCRAPI_SPEC" ] || [ -z "$GCP_WIF" ] || [ -z "$GCP_SA" ]; then
+            echo "::notice::Environment '${{ needs.resolve-cleanup.outputs.gh_environment }}' is not configured for live CXAS cleanup. Skipping."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate to Google Cloud
+        if: steps.config.outputs.ready == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Python and uv
+        if: steps.config.outputs.ready == 'true'
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install cxas-scrapi
+        if: steps.config.outputs.ready == 'true'
+        env:
+          CXAS_SCRAPI_SPEC: ${{ vars.CXAS_SCRAPI_INSTALL_SPEC }}
+        run: |
+          uv venv .venv --clear --quiet
+          uv pip install --python .venv/bin/python "$CXAS_SCRAPI_SPEC"
+
+      - name: Delete ephemeral CXAS app if it exists
+        if: steps.config.outputs.ready == 'true'
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_LOCATION: ${{ vars.GCP_LOCATION }}
+          EPHEMERAL_APP: ${{ steps.config.outputs.ephemeral_app }}
+        run: |
+          if uv run cxas --no-input delete \
+            --display-name "$EPHEMERAL_APP" \
+            --project-id "$GCP_PROJECT_ID" \
+            --location "$GCP_LOCATION" \
+            --force; then
+            echo "Deleted ephemeral app '${EPHEMERAL_APP}'."
+          else
+            echo "::notice::Ephemeral app '${EPHEMERAL_APP}' did not exist or was already deleted."
+          fi

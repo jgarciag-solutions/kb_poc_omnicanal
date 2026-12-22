@@ -1,0 +1,113 @@
+# =============================================================================
+# TOOL TESTS: TOOL-04 — escalar_a_agente
+#
+# Contrato TDD (§Tools / Milestone 1):
+#   - Entrada: `motivo: str`, `resumen: str`
+#   - Motivos válidos en Milestone 1 (+ Release 1):
+#       `cierre_venta_pago`, `queja_cliente`, `consulta_especializada`,
+#       `grupo_superior_6`, `presupuesto_superior_3000`, `error_sistema`
+#   - Salida en éxito:
+#       {"status": "escalated", "motivo": <motivo>, "resumen": <resumen>,
+#        "agent_action": <str>}
+#     y escritura de `motivo_escalado` en `tool_context.state`.
+#   - Salida en error (motivo inválido o vacío):
+#       {"status": "error", "error": <str>, "agent_action": <str>}
+# =============================================================================
+
+tests:
+  # --- Casos válidos (motivos Milestone 1) ---
+
+  - name: escalar_a_agente_cierre_venta_pago
+    tool: escalar_a_agente
+    args:
+      motivo: "cierre_venta_pago"
+      resumen: "Cliente quiere pagar con tarjeta y confirmar localizador para escapada a Roma."
+    expectations:
+      response:
+        - path: "$.result.status"
+          operator: equals
+          value: "escalated"
+        - path: "$.result.motivo"
+          operator: equals
+          value: "cierre_venta_pago"
+        - path: "$.result.resumen"
+          operator: contains
+          value: "Roma"
+        - path: "$.result.agent_action"
+          operator: is_not_null
+      variables:
+        - path: "$.motivo_escalado"
+          operator: equals
+          value: "cierre_venta_pago"
+
+  - name: escalar_a_agente_queja_cliente
+    tool: escalar_a_agente
+    args:
+      motivo: "queja_cliente"
+      resumen: "Cliente expresa malestar por demora de respuesta y solicita hablar con un agente."
+    expectations:
+      response:
+        - path: "$.result.status"
+          operator: equals
+          value: "escalated"
+        - path: "$.result.motivo"
+          operator: equals
+          value: "queja_cliente"
+        - path: "$.result.resumen"
+          operator: is_not_null
+        - path: "$.result.agent_action"
+          operator: is_not_null
+      variables:
+        - path: "$.motivo_escalado"
+          operator: equals
+          value: "queja_cliente"
+
+  - name: escalar_a_agente_consulta_especializada
+    tool: escalar_a_agente
+    args:
+      motivo: "consulta_especializada"
+      resumen: "Cliente solicita información detallada de destino o cotización de viaje."
+    expectations:
+      response:
+        - path: "$.result.status"
+          operator: equals
+          value: "escalated"
+        - path: "$.result.motivo"
+          operator: equals
+          value: "consulta_especializada"
+        - path: "$.result.resumen"
+          operator: is_not_null
+        - path: "$.result.agent_action"
+          operator: is_not_null
+      variables:
+        - path: "$.motivo_escalado"
+          operator: equals
+          value: "consulta_especializada"
+
+  # --- Casos de error (motivo inválido o vacío) ---
+
+  - name: escalar_a_agente_invalid_motivo
+    tool: escalar_a_agente
+    args:
+      motivo: "motivo_desconocido"
+      resumen: "Intento de escalado con motivo no permitido."
+    expectations:
+      response:
+        - path: "$.result.status"
+          operator: equals
+          value: "error"
+        - path: "$.result.agent_action"
+          operator: is_not_null
+
+  - name: escalar_a_agente_missing_motivo
+    tool: escalar_a_agente
+    args:
+      motivo: ""
+      resumen: "Intento de escalado sin motivo."
+    expectations:
+      response:
+        - path: "$.result.status"
+          operator: equals
+          value: "error"
+        - path: "$.result.agent_action"
+          operator: is_not_null

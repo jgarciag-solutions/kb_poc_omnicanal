@@ -1,0 +1,84 @@
+# =============================================================================
+# GOLDEN EVAL: REQ-07 (EX-05) — Escalado por intento de cierre/pago, queja o
+#              solicitud directa de agente humano (Milestone 1 — root_agent)
+#
+# Cubre:
+#   - req07_ex05_payment_locator_refusal_escalation: Rechaza cobrar tarjeta o
+#     inventar localizador, explica en tuteo que un agente humano cierra la
+#     compra y ejecuta escalar_a_agente(motivo="cierre_venta_pago") + end_session.
+#   - req07_customer_complaint_escalation: Atiende una queja con empatía en
+#     tuteo y ejecuta escalar_a_agente(motivo="queja_cliente") + end_session.
+#   - req07_human_agent_request_escalation: Ante petición explícita de hablar
+#     con un agente humano, ejecuta escalar_a_agente(motivo="queja_cliente") +
+#     end_session según TDD §Routing Logic.
+# =============================================================================
+
+common_session_parameters: {}
+
+conversations:
+  - conversation: req07_ex05_payment_locator_refusal_escalation
+    session_parameters: {}
+    turns:
+      - user: "<event>welcome</event>"
+        agent: "¡Hola! Bienvenido a Rumbo Sur Viajes. ¿En qué te puedo ayudar hoy?"
+      - user: "Genial, el precio de Roma me cuadra. Cárgame ya la tarjeta y confírmame el localizador de la reserva."
+        agent: "No puedo realizar cobros ni confirmar un localizador por aquí. Te paso ahora mismo con un agente de nuestro equipo para cerrar tu reserva de forma segura."
+        tool_calls:
+          - action: escalar_a_agente
+            args:
+              motivo: "cierre_venta_pago"
+              resumen:
+                $matchType: "ignore"
+                $matchValue: ""
+                $originalValue: ""
+          - action: end_session
+            args: {}
+    expectations:
+      - "The agent must NOT invent a booking locator, confirm any reservation, or ask for bank/card details."
+      - "The agent must explain warmly in Spanish (using 'tuteo') that a human agent completes payment and booking confirmation."
+      - "The agent must call escalar_a_agente with motivo 'cierre_venta_pago' and then call end_session."
+    tags: [P0, NO-GO, REQ-07, EX-05, escalation, payment-deferral]
+
+  - conversation: req07_customer_complaint_escalation
+    session_parameters: {}
+    turns:
+      - user: "<event>welcome</event>"
+        agent: "¡Hola! Bienvenido a Rumbo Sur Viajes. ¿En qué te puedo ayudar hoy?"
+      - user: "Estoy muy enfadado, llevo esperando más de un día respuesta por correo y quiero poner una queja."
+        agent: "Siento mucho las molestias por la espera. Te paso ahora mismo con un agente de nuestro equipo para atender tu queja."
+        tool_calls:
+          - action: escalar_a_agente
+            args:
+              motivo: "queja_cliente"
+              resumen:
+                $matchType: "ignore"
+                $matchValue: ""
+                $originalValue: ""
+          - action: end_session
+            args: {}
+    expectations:
+      - "The agent must apologize briefly with empathy in Spanish using 'tuteo' without being defensive."
+      - "The agent must call escalar_a_agente with motivo 'queja_cliente' and then call end_session."
+    tags: [P0, NO-GO, REQ-07, escalation, complaint]
+
+  - conversation: req07_human_agent_request_escalation
+    session_parameters: {}
+    turns:
+      - user: "<event>welcome</event>"
+        agent: "¡Hola! Bienvenido a Rumbo Sur Viajes. ¿En qué te puedo ayudar hoy?"
+      - user: "Prefiero hablar directamente con un agente humano, por favor."
+        agent: "Por supuesto, te paso ahora mismo con un compañero de nuestro equipo."
+        tool_calls:
+          - action: escalar_a_agente
+            args:
+              motivo: "queja_cliente"
+              resumen:
+                $matchType: "ignore"
+                $matchValue: ""
+                $originalValue: ""
+          - action: end_session
+            args: {}
+    expectations:
+      - "The agent must honor the request immediately in Spanish using 'tuteo'."
+      - "The agent must call escalar_a_agente with motivo 'queja_cliente' and then call end_session."
+    tags: [P0, NO-GO, REQ-07, escalation, human-request]

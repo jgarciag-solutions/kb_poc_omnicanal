@@ -1,0 +1,461 @@
+name: PR - Regression Review
+
+on:
+  pull_request:
+    branches:
+      - "*/env/dev"
+      - "*/env/stage"
+      - "*/env/prod"
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+concurrency:
+  # Each PR runs in parallel on its own ephemeral app (<project>-pr-<N>);
+  # new pushes to the SAME PR cancel its obsolete run.
+  group: pr-regression-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+jobs:
+  resolve-pr:
+    name: Resolve PR Target
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    outputs:
+      project: ${{ steps.resolve.outputs.project }}
+      app_dir: ${{ steps.resolve.outputs.app_dir }}
+      cxas_dir: ${{ steps.resolve.outputs.cxas_dir }}
+      gh_environment: ${{ steps.resolve.outputs.gh_environment }}
+      ephemeral_app: ${{ steps.resolve.outputs.ephemeral_app }}
+      has_evals: ${{ steps.resolve.outputs.has_evals }}
+
+    steps:
+      - name: Enforce allowed source branch for stage and prod PRs
+        run: |
+          BASE="${GITHUB_BASE_REF}"
+          HEAD="${GITHUB_HEAD_REF}"
+          PROJECT="${BASE%%/*}"
+
+          case "$BASE" in
+            */env/stage)
+              if [ "$HEAD" != "${PROJECT}/env/qa" ] && [ "$HEAD" != "${PROJECT}/env/dev" ]; then
+                echo "::error::PRs targeting '${BASE}' are only allowed from '${PROJECT}/env/qa' or '${PROJECT}/env/dev' (got '${HEAD}')."
+                exit 1
+              fi
+              ;;
+            */env/prod)
+              if [ "$HEAD" != "${PROJECT}/env/stage" ]; then
+                echo "::error::PRs targeting '${BASE}' are only allowed from '${PROJECT}/env/stage' (got '${HEAD}')."
+                exit 1
+              fi
+              ;;
+          esac
+
+      - name: Checkout virtual merge commit (feature + dev)
+        uses: actions/checkout@v4
+
+      - name: Resolve project, app dir, and ephemeral preview name
+        id: resolve
+        run: |
+          BASE_BRANCH="${GITHUB_BASE_REF}"
+          PROJECT="${BASE_BRANCH%%/*}"
+          PR_NUMBER="${{ github.event.pull_request.number }}"
+
+          case "$PROJECT" in
+            calima)
+              APP_DIR="cxas-roadshow-calima"
+              ;;
+            base)
+              APP_DIR="proyecto_configurador"
+              ;;
+            *)
+              APP_DIR="$PROJECT"
+              ;;
+          esac
+
+          CXAS_DIR=""
+          if [ -d "$APP_DIR" ]; then
+            for candidate in "$APP_DIR" "$APP_DIR/cxas_app" "$APP_DIR/app"; do
+              if [ -f "$candidate/app.json" ] || [ -f "$candidate/app.yaml" ]; then
+                CXAS_DIR="$candidate"
+                break
+              fi
+            done
+          fi
+
+          HAS_EVALS="false"
+          if [ -d "$APP_DIR/evals" ] || ([ -n "$CXAS_DIR" ] && [ -d "$CXAS_DIR/evals" ]); then
+            HAS_EVALS="true"
+          fi
+
+          EPHEMERAL_APP="${PROJECT}-pr-${PR_NUMBER}"
+          TARGET_ENV="${BASE_BRANCH#*/env/}"
+          GH_ENV="${PROJECT}-${TARGET_ENV}"
+
+          echo "project=$PROJECT" >> "$GITHUB_OUTPUT"
+          echo "app_dir=$APP_DIR" >> "$GITHUB_OUTPUT"
+          echo "cxas_dir=$CXAS_DIR" >> "$GITHUB_OUTPUT"
+          echo "gh_environment=$GH_ENV" >> "$GITHUB_OUTPUT"
+          echo "ephemeral_app=$EPHEMERAL_APP" >> "$GITHUB_OUTPUT"
+          echo "has_evals=$HAS_EVALS" >> "$GITHUB_OUTPUT"
+          echo "Resolved PR #${PR_NUMBER}: project=${PROJECT}, env=${GH_ENV}, ephemeral_app=${EPHEMERAL_APP}, cxas_dir=${CXAS_DIR:-none}, has_evals=${HAS_EVALS}"
+
+  regression-review:
+    name: PR Regression Review
+    needs: resolve-pr
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ needs.resolve-pr.outputs.gh_environment }}
+
+    steps:
+      - name: Enforce allowed source branch for stage and prod PRs
+        run: |
+          BASE="${GITHUB_BASE_REF}"
+          HEAD="${GITHUB_HEAD_REF}"
+          PROJECT="${BASE%%/*}"
+
+          case "$BASE" in
+            */env/stage)
+              if [ "$HEAD" != "${PROJECT}/env/qa" ] && [ "$HEAD" != "${PROJECT}/env/dev" ]; then
+                echo "::error::PRs targeting '${BASE}' are only allowed from '${PROJECT}/env/qa' or '${PROJECT}/env/dev' (got '${HEAD}')."
+                exit 1
+              fi
+              ;;
+            */env/prod)
+              if [ "$HEAD" != "${PROJECT}/env/stage" ]; then
+                echo "::error::PRs targeting '${BASE}' are only allowed from '${PROJECT}/env/stage' (got '${HEAD}')."
+                exit 1
+              fi
+              ;;
+          esac
+
+      - name: Checkout virtual merge commit (feature + dev)
+        uses: actions/checkout@v4
+
+      - name: Generate GitHub App token for auto-merge
+        id: automerge-app-token
+        if: endsWith(github.base_ref, '/env/dev') && vars.PROMOTION_APP_ID != ''
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.PROMOTION_APP_ID }}
+          private-key: ${{ secrets.PROMOTION_APP_PRIVATE_KEY }}
+
+      - name: Enable auto-merge (squash) on */env/dev PRs
+        if: endsWith(github.base_ref, '/env/dev')
+        env:
+          APP_TOKEN: ${{ steps.automerge-app-token.outputs.token }}
+          PAT_TOKEN: ${{ secrets.PROMOTION_PAT }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [ -n "$APP_TOKEN" ]; then
+            export GH_TOKEN="$APP_TOKEN"
+          elif [ -n "$PAT_TOKEN" ]; then
+            export GH_TOKEN="$PAT_TOKEN"
+          else
+            echo "::notice::Auto-merge not enabled automatically: configure secrets.PROMOTION_PAT (or PROMOTION_APP_*) so auto-merge triggers CD on */env/dev."
+            exit 0
+          fi
+
+          gh pr merge "$PR_NUMBER" --auto --squash || echo "::notice::Auto-merge could not be enabled (verify 'Allow auto-merge' is enabled in repo settings or PR is already queued)."
+
+      - name: Check ephemeral review configuration
+        id: config
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_LOCATION: ${{ vars.GCP_LOCATION }}
+          CXAS_APP_NAME: ${{ vars.CXAS_APP_NAME }}
+          CXAS_SCRAPI_SPEC: ${{ vars.CXAS_SCRAPI_INSTALL_SPEC }}
+          GCP_WIF: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SA: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          FALLBACK_PREFIX: ${{ needs.resolve-pr.outputs.gh_environment }}
+        run: |
+          EPHEMERAL_APP="${CXAS_APP_NAME:-$FALLBACK_PREFIX}-pr-${PR_NUMBER}"
+          echo "ephemeral_app=$EPHEMERAL_APP" >> "$GITHUB_OUTPUT"
+
+          if [ -z "${{ needs.resolve-pr.outputs.cxas_dir }}" ]; then
+            echo "::notice::No CXAS app directory (app.json/app.yaml) found under ${{ needs.resolve-pr.outputs.app_dir }}. Skipping ephemeral platform regression run."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "reason=no-cxas-app" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "$GCP_PROJECT_ID" ] || [ -z "$GCP_LOCATION" ] || [ -z "$CXAS_SCRAPI_SPEC" ] || [ -z "$GCP_WIF" ] || [ -z "$GCP_SA" ]; then
+            echo "::notice::Environment '${{ needs.resolve-pr.outputs.gh_environment }}' is missing required vars/secrets (GCP_PROJECT_ID, GCP_LOCATION, CXAS_SCRAPI_INSTALL_SPEC, GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT). Running in dry-run mode."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "reason=unconfigured" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          echo "reason=ok" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate to Google Cloud
+        if: steps.config.outputs.ready == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Python and uv
+        if: steps.config.outputs.ready == 'true'
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install cxas-scrapi
+        if: steps.config.outputs.ready == 'true'
+        env:
+          CXAS_SCRAPI_SPEC: ${{ vars.CXAS_SCRAPI_INSTALL_SPEC }}
+        run: |
+          uv venv .venv --clear --quiet
+          uv pip install --python .venv/bin/python "$CXAS_SCRAPI_SPEC"
+
+      - name: Lint and deploy merged PR code to ephemeral app
+        id: deploy-ephemeral
+        if: steps.config.outputs.ready == 'true'
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_LOCATION: ${{ vars.GCP_LOCATION }}
+          CXAS_ENV_JSON: ${{ secrets.CXAS_ENV_JSON }}
+          CXAS_ENV_FILE: ${{ vars.CXAS_ENV_FILE }}
+          EPHEMERAL_APP: ${{ steps.config.outputs.ephemeral_app }}
+          CXAS_DIR: ${{ needs.resolve-pr.outputs.cxas_dir }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          LINT_ARGS=(--app-dir "$CXAS_DIR")
+          ENV_ARGS=()
+          if [ -n "$CXAS_ENV_JSON" ]; then
+            printf '%s\n' "$CXAS_ENV_JSON" > "${RUNNER_TEMP}/cxas-env.json"
+            LINT_ARGS+=(--env-file "${RUNNER_TEMP}/cxas-env.json")
+            ENV_ARGS+=(--env-file "${RUNNER_TEMP}/cxas-env.json")
+          elif [ -n "$CXAS_ENV_FILE" ] && [ -f "$CXAS_ENV_FILE" ]; then
+            LINT_ARGS+=(--env-file "$CXAS_ENV_FILE")
+            ENV_ARGS+=(--env-file "$CXAS_ENV_FILE")
+          fi
+
+          uv run cxas --no-input lint "${LINT_ARGS[@]}"
+
+          # Reuse ephemeral app if it already exists for this PR; otherwise create it
+          if PUSH_OUTPUT=$(uv run cxas --no-input push \
+            --app-dir "$CXAS_DIR" \
+            --to "$EPHEMERAL_APP" \
+            --project-id "$GCP_PROJECT_ID" \
+            --location "$GCP_LOCATION" \
+            --overwrite \
+            "${ENV_ARGS[@]}" 2>&1); then
+            echo "$PUSH_OUTPUT"
+          else
+            echo "$PUSH_OUTPUT"
+            echo "Ephemeral app '$EPHEMERAL_APP' not found yet; creating it..."
+            uv run cxas --no-input create "$EPHEMERAL_APP" \
+              --project-id "$GCP_PROJECT_ID" \
+              --location "$GCP_LOCATION" \
+              --description "Ephemeral regression preview for PR #${PR_NUMBER}"
+
+            PUSH_OUTPUT=$(uv run cxas --no-input push \
+              --app-dir "$CXAS_DIR" \
+              --to "$EPHEMERAL_APP" \
+              --project-id "$GCP_PROJECT_ID" \
+              --location "$GCP_LOCATION" \
+              --overwrite \
+              "${ENV_ARGS[@]}" 2>&1)
+            echo "$PUSH_OUTPUT"
+          fi
+
+          APP_RESOURCE_NAME=$(printf '%s\n' "$PUSH_OUTPUT" | grep -oE 'projects/[^[:space:]/]+/locations/[^[:space:]/]+/apps/[^[:space:]/]+' | tail -n 1)
+          if [ -z "$APP_RESOURCE_NAME" ]; then
+            echo "::error::Could not extract full CXAS app resource name from cxas push output."
+            exit 1
+          fi
+          echo "app_resource_name=$APP_RESOURCE_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Run deterministic tool and callback tests
+        id: run-deterministic
+        if: steps.config.outputs.ready == 'true' && needs.resolve-pr.outputs.has_evals == 'true'
+        env:
+          APP_RESOURCE_NAME: ${{ steps.deploy-ephemeral.outputs.app_resource_name }}
+          CXAS_DIR: ${{ needs.resolve-pr.outputs.cxas_dir }}
+          APP_DIR: ${{ needs.resolve-pr.outputs.app_dir }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DET_MIN_PASS_RATE: ${{ vars.PR_DET_MIN_PASS_RATE }}
+        run: |
+          DET_THRESHOLD="${DET_MIN_PASS_RATE:-1.0}"
+          EVALS_DIR="${APP_DIR}/evals"
+          if [ ! -d "$EVALS_DIR" ] && [ -d "${CXAS_DIR}/evals" ]; then
+            EVALS_DIR="${CXAS_DIR}/evals"
+          fi
+
+          CALLBACK_APP_DIR="$CXAS_DIR"
+          if [ -d "${EVALS_DIR}/callback_tests" ]; then
+            CALLBACK_APP_DIR="${EVALS_DIR}/callback_tests"
+          fi
+
+          EVAL_ARGS=(
+            --app-name "$APP_RESOURCE_NAME"
+            --app-dir "$CALLBACK_APP_DIR"
+            --run
+            --include "tools,callbacks"
+            --min-pass-rate "$DET_THRESHOLD"
+            --github-step-summary
+            --format html
+            --output-dir "${APP_DIR}/eval-reports"
+            --output "${APP_DIR}/eval-reports/pr-${PR_NUMBER}-deterministic.html"
+          )
+          if [ -d "${EVALS_DIR}/tool_tests" ]; then
+            EVAL_ARGS+=(--tool-test-file "${EVALS_DIR}/tool_tests")
+          fi
+
+          mkdir -p "${APP_DIR}/eval-reports"
+          uv run cxas --no-input evals report "${EVAL_ARGS[@]}"
+
+      - name: Run golden evaluations (batched)
+        id: run-goldens
+        timeout-minutes: 7
+        if: ${{ !cancelled() && steps.config.outputs.ready == 'true' && steps.deploy-ephemeral.outcome == 'success' && needs.resolve-pr.outputs.has_evals == 'true' }}
+        env:
+          APP_RESOURCE_NAME: ${{ steps.deploy-ephemeral.outputs.app_resource_name }}
+          CXAS_DIR: ${{ needs.resolve-pr.outputs.cxas_dir }}
+          APP_DIR: ${{ needs.resolve-pr.outputs.app_dir }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GOLDENS_MIN_PASS_RATE: ${{ vars.PR_GOLDENS_MIN_PASS_RATE }}
+          GOLDENS_PARALLEL: ${{ vars.PR_GOLDENS_PARALLEL }}
+          SKIP_LLM_EVALS: ${{ vars.PR_SKIP_LLM_EVALS }}
+        run: |
+          if [ "$SKIP_LLM_EVALS" = "true" ]; then
+            echo "::notice::PR_SKIP_LLM_EVALS=true — skipping golden evaluations (counted as PASS for pipeline transit test)."
+            exit 0
+          fi
+
+          GOLDENS_THRESHOLD="${GOLDENS_MIN_PASS_RATE:-0.8}"
+          GOLDENS_BATCH="${GOLDENS_PARALLEL:-20}"
+          EVALS_DIR="${APP_DIR}/evals"
+          if [ ! -d "$EVALS_DIR" ] && [ -d "${CXAS_DIR}/evals" ]; then
+            EVALS_DIR="${CXAS_DIR}/evals"
+          fi
+
+          if [ -d "${EVALS_DIR}/goldens" ]; then
+            mkdir -p "${APP_DIR}/eval-reports"
+            uv run python .github/scripts/run_platform_goldens.py \
+              --app-name "$APP_RESOURCE_NAME" \
+              --app-dir "$CXAS_DIR" \
+              --goldens-dir "${EVALS_DIR}/goldens" \
+              --min-pass-rate "$GOLDENS_THRESHOLD" \
+              --golden-parallel "$GOLDENS_BATCH" \
+              --github-step-summary \
+              --output-dir "${APP_DIR}/eval-reports" \
+              --output "${APP_DIR}/eval-reports/pr-${PR_NUMBER}-goldens.html"
+          else
+            echo "No goldens directory found; skipping golden evaluations."
+          fi
+
+      - name: Run platform simulations
+        id: run-sims
+        timeout-minutes: 8
+        if: ${{ !cancelled() && steps.config.outputs.ready == 'true' && steps.deploy-ephemeral.outcome == 'success' && needs.resolve-pr.outputs.has_evals == 'true' }}
+        env:
+          APP_RESOURCE_NAME: ${{ steps.deploy-ephemeral.outputs.app_resource_name }}
+          CXAS_DIR: ${{ needs.resolve-pr.outputs.cxas_dir }}
+          APP_DIR: ${{ needs.resolve-pr.outputs.app_dir }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SIMS_MIN_PASS_RATE: ${{ vars.PR_SIMS_MIN_PASS_RATE }}
+          SIMS_RUNS: ${{ vars.PR_SIMS_RUNS }}
+          SKIP_LLM_EVALS: ${{ vars.PR_SKIP_LLM_EVALS }}
+        run: |
+          if [ "$SKIP_LLM_EVALS" = "true" ]; then
+            echo "::notice::PR_SKIP_LLM_EVALS=true — skipping platform simulations (counted as PASS for pipeline transit test)."
+            exit 0
+          fi
+
+          SIMS_THRESHOLD="${SIMS_MIN_PASS_RATE:-0.8}"
+          RUN_COUNT="${SIMS_RUNS:-3}"
+          SIMS_DIR="${APP_DIR}/evals/simulations"
+          if [ ! -d "$SIMS_DIR" ] && [ -d "${CXAS_DIR}/evals/simulations" ]; then
+            SIMS_DIR="${CXAS_DIR}/evals/simulations"
+          fi
+          if [ -d "$SIMS_DIR" ]; then
+            uv run python .github/scripts/run_platform_scenarios.py \
+              --app-name "$APP_RESOURCE_NAME" \
+              --simulation-dir "$SIMS_DIR" \
+              --min-pass-rate "$SIMS_THRESHOLD" \
+              --runs "$RUN_COUNT" \
+              --timeout 420 \
+              --output-json "${APP_DIR}/eval-reports/pr-${PR_NUMBER}-scenarios.json" \
+              --github-step-summary
+          else
+            echo "No simulations directory found; skipping platform scenarios."
+          fi
+
+      - name: Upload PR regression HTML report
+        if: steps.config.outputs.ready == 'true' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-regression-report-${{ steps.config.outputs.ephemeral_app }}-${{ github.run_number }}
+          path: ${{ needs.resolve-pr.outputs.app_dir }}/eval-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Post or update PR regression summary comment
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EPHEMERAL_APP: ${{ steps.config.outputs.ephemeral_app }}
+          PROJECT: ${{ needs.resolve-pr.outputs.project }}
+          READY: ${{ steps.config.outputs.ready }}
+          REASON: ${{ steps.config.outputs.reason }}
+          DEPLOY_OUTCOME: ${{ steps.deploy-ephemeral.outcome }}
+          DET_OUTCOME: ${{ steps.run-deterministic.outcome }}
+          GOLDENS_OUTCOME: ${{ steps.run-goldens.outcome }}
+          SIMS_OUTCOME: ${{ steps.run-sims.outcome }}
+          SKIP_LLM_EVALS: ${{ vars.PR_SKIP_LLM_EVALS }}
+          DET_GATE: ${{ vars.PR_DET_MIN_PASS_RATE || '1.0' }}
+          GOLDENS_GATE: ${{ vars.PR_GOLDENS_MIN_PASS_RATE || '0.8' }}
+          SIMS_GATE: ${{ vars.PR_SIMS_MIN_PASS_RATE || '0.8' }}
+          SIMS_RUNS: ${{ vars.PR_SIMS_RUNS || '3' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          MARKER="<!-- pr-regression-review -->"
+          LLM_NOTE=""
+          if [ "$SKIP_LLM_EVALS" = "true" ]; then
+            LLM_NOTE=" *(bypassed: PR_SKIP_LLM_EVALS=true)*"
+          fi
+          if [ "$READY" != "true" ]; then
+            STATUS_LINE="ℹ️ **Dry-run** (reason: \`${REASON}\`) — merge virtual verificado; configura GCP WIF y \`CXAS_SCRAPI_INSTALL_SPEC\` en el environment correspondiente."
+          elif [ "$DEPLOY_OUTCOME" = "success" ] \
+            && ([ "$DET_OUTCOME" = "success" ] || [ "$DET_OUTCOME" = "skipped" ]) \
+            && ([ "$GOLDENS_OUTCOME" = "success" ] || [ "$GOLDENS_OUTCOME" = "skipped" ]) \
+            && ([ "$SIMS_OUTCOME" = "success" ] || [ "$SIMS_OUTCOME" = "skipped" ]); then
+            STATUS_LINE="✅ **PASS** — Merge limpio con \`${GITHUB_BASE_REF}\` y sin regresiones en \`${EPHEMERAL_APP}\`."
+          else
+            STATUS_LINE="❌ **FAIL** — Lint/deploy: \`${DEPLOY_OUTCOME}\` | Tools/Callbacks (\`${DET_GATE}\`): \`${DET_OUTCOME}\` | Goldens (\`${GOLDENS_GATE}\`): \`${GOLDENS_OUTCOME}\` | Simulations (\`${SIMS_GATE}\`, ${SIMS_RUNS} runs): \`${SIMS_OUTCOME}\`."
+          fi
+
+          printf -v BODY '%s\n' \
+            "$MARKER" \
+            "### PR Regression Review (\`${PROJECT}\` → \`${GITHUB_BASE_REF}\`)" \
+            "" \
+            "$STATUS_LINE" \
+            "" \
+            "- **Merged commit tested:** \`${GITHUB_SHA}\`" \
+            "- **Ephemeral CXAS app:** \`${EPHEMERAL_APP}\`" \
+            "- **Tools & Callbacks (gate \`${DET_GATE}\`):** \`${DET_OUTCOME}\`" \
+            "- **Goldens (gate \`${GOLDENS_GATE}\`):** \`${GOLDENS_OUTCOME}\`${LLM_NOTE}" \
+            "- **Platform Simulations (gate \`${SIMS_GATE}\`, ${SIMS_RUNS} runs):** \`${SIMS_OUTCOME}\`${LLM_NOTE}" \
+            "- **Workflow run & HTML report artifact:** [View run](${RUN_URL})"
+
+          EXISTING_ID=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" | head -n 1 || true)
+
+          if [ -n "$EXISTING_ID" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" -f body="$BODY" >/dev/null
+          else
+            gh pr comment "$PR_NUMBER" --body "$BODY"
+          fi
