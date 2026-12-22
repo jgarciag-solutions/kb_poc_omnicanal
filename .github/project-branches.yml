@@ -37,17 +37,17 @@ projects:
       "calima/env/stage": "calima/env/qa"
       "calima/env/prod": "calima/env/stage"
 
-  omnicanal:
+  kutxabank:
     directory: "kb-poc-omnicanal"
-    main_branch: "omnicanal/main"
-    env_pattern: "omnicanal/env/*"
-    feature_pattern: "omnicanal/features/**"
-    fix_pattern: "omnicanal/fixes/**"
+    main_branch: "kutxabank/main"
+    env_pattern: "kutxabank/env/*"
+    feature_pattern: "kutxabank/features/**"
+    fix_pattern: "kutxabank/fixes/**"
     promotions:
-      "omnicanal/env/dev": "omnicanal/env/qa"
-      "omnicanal/env/qa": "omnicanal/env/stage"
-      "omnicanal/env/stage": "omnicanal/env/prod"
+      "kutxabank/env/dev": "kutxabank/env/qa"
+      "kutxabank/env/qa": "kutxabank/env/stage"
+      "kutxabank/env/stage": "kutxabank/env/prod"
     backmerges:
-      "omnicanal/env/qa": "omnicanal/env/dev"
-      "omnicanal/env/stage": "omnicanal/env/qa"
-      "omnicanal/env/prod": "omnicanal/env/stage"
+      "kutxabank/env/qa": "kutxabank/env/dev"
+      "kutxabank/env/stage": "kutxabank/env/qa"
+      "kutxabank/env/prod": "kutxabank/env/stage"
